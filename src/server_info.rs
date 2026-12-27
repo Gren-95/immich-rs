@@ -5,7 +5,7 @@ use std::thread;
 use serde_json::Value;
 
 use crate::api::ApiError;
-use crate::auth::{authenticate, fatal_api_error, require_permissions};
+use crate::auth::{Connection, authenticate, fatal_api_error, require_permissions};
 use crate::cli::GlobalOptions;
 use crate::error::Result;
 
@@ -39,6 +39,11 @@ pub fn server_info(options: &GlobalOptions) -> Result<()> {
     let client = &connection.client;
     require_permissions(client, &["server.about", "asset.statistics", "user.read"])?;
 
+    print_info(&connection).inspect_err(|_| client.print_version_hint())
+}
+
+fn print_info(connection: &Connection) -> Result<()> {
+    let client = &connection.client;
     // The original fires these four requests concurrently (`Promise.all`).
     let (version, media_types, stats, user) = thread::scope(|scope| {
         let version = scope.spawn(|| client.get_server_version());

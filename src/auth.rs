@@ -33,6 +33,9 @@ pub fn connect(raw_url: &str, key: &str) -> Result<Connection> {
     let client = Client::new(&url, key);
     if let Err(error) = client.get_my_user() {
         api::log_error(&error, &format!("Failed to connect to server {url}"));
+        if !matches!(error, ApiError::Transport(_)) {
+            client.print_version_hint();
+        }
         return Err(Error::Exit(1));
     }
     Ok(Connection { client, url })
@@ -66,7 +69,8 @@ pub fn authenticate(options: &GlobalOptions) -> Result<Connection> {
 pub fn require_permissions(client: &Client, permissions: &[&str]) -> Result<()> {
     let api_key = client
         .get_my_api_key()
-        .map_err(|error| fatal_api_error(&error, "Failed to load API key"))?;
+        .map_err(|error| fatal_api_error(&error, "Failed to load API key"))
+        .inspect_err(|_| client.print_version_hint())?;
     if api_key.permissions.iter().any(|permission| permission == "all") {
         return Ok(());
     }

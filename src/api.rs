@@ -126,6 +126,10 @@ pub struct BulkCheckResult {
     pub id: String,
     pub action: String,
     pub asset_id: Option<String>,
+    /// Why a file was rejected: `duplicate` or `unsupported-format`.
+    pub reason: Option<String>,
+    /// Whether the copy on the server is in its trash.
+    pub is_trashed: Option<bool>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -277,6 +281,16 @@ impl Client {
         self.get("/server/version")
     }
 
+    /// Said after a failure: whether the server is of another major version than this program was
+    /// made for, which explains errors that make little sense by themselves.
+    pub fn print_version_hint(&self) {
+        if let Ok(server) = self.get_server_version()
+            && let Some(hint) = version_hint(&server, env!("CARGO_PKG_VERSION"))
+        {
+            eprintln!("{hint}");
+        }
+    }
+
     pub fn get_supported_media_types(&self) -> Result<MediaTypes, ApiError> {
         self.get("/server/media-types")
     }
@@ -366,6 +380,22 @@ impl Client {
     }
 }
 
+/// What to do when the server's major version is not that of `own`; `None` when they agree.
+fn version_hint(server: &ServerVersion, own: &str) -> Option<String> {
+    let major = server.major.as_u64()?;
+    let own_major: u64 = own.split('.').next()?.parse().ok()?;
+    let advice = match major.cmp(&own_major) {
+        std::cmp::Ordering::Equal => return None,
+        std::cmp::Ordering::Less => "Update the server, or use an older release of immich-rs",
+        std::cmp::Ordering::Greater => "Look for a newer release of immich-rs",
+    };
+    Some(format!(
+        "Note: the server runs Immich {major}.{}.{}, and this immich-rs is made for Immich {own}. \
+         That may be the cause. {advice}: https://github.com/Gren-95/immich-rs/releases",
+        server.minor, server.patch
+    ))
+}
+
 /// `encodeURIComponent` for path parameters.
 fn encode_uri_component(value: &str) -> String {
     let mut output = String::with_capacity(value.len());
@@ -390,6 +420,20 @@ pub fn find_sidecar(filepath: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hints_only_at_another_major_version() {
+        let server = |major: u64| ServerVersion {
+            major: major.into(),
+            minor: 1.into(),
+            patch: 2.into(),
+        };
+        assert_eq!(version_hint(&server(4), "4.0.1"), None);
+        let older = version_hint(&server(2), "4.0.1").expect("hint");
+        assert!(older.contains("runs Immich 2.1.2") && older.contains("made for Immich 4.0.1"));
+        assert!(older.contains("Update the server"));
+        assert!(version_hint(&server(5), "4.0.1").is_some_and(|hint| hint.contains("newer release")));
+    }
 
     #[test]
     fn encodes_path_parameters() {

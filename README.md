@@ -12,6 +12,9 @@ command line. immich-rs is a Rust rewrite of the official Immich CLI (`immich`, 
 - **Same interface.** The same commands, options, environment variables, `auth.yml` file and
   console output, so existing scripts and logins keep working.
 - **One static binary.** No Node.js or npm: download one file and run it.
+- **A little more, when asked.** It can [remember hashes](#remembering-hashes) between runs and name
+  [albums after nested folders](#albums-from-folders). Without those options it does what the
+  original does.
 - **Kept current.** A monthly checkup compares it with the newest `@immich/cli` and lists the
   upstream changes to port.
 
@@ -107,9 +110,11 @@ Options:
   -r, --recursive             Recursive (default: false, env: IMMICH_RECURSIVE)
   -i, --ignore <pattern>      Pattern to ignore (env: IMMICH_IGNORE_PATHS)
       --skip-hash             Don't hash files before upload (default: false, env: IMMICH_SKIP_HASH)
+      --hash-cache            Remember hashes, so unchanged files are not read again next time (default: false, env: IMMICH_RS_HASH_CACHE)
   -H, --include-hidden        Include hidden folders (default: false, env: IMMICH_INCLUDE_HIDDEN)
   -a, --album                 Automatically create albums based on folder name (default: false, env: IMMICH_AUTO_CREATE_ALBUM)
   -A, --album-name <name>     Add all assets to specified album (env: IMMICH_ALBUM_NAME)
+      --album-by <folders>    Create albums named after the folder, its path below the given folder, or the topmost folder (choices: "folder", "path", "top", env: IMMICH_RS_ALBUM_BY)
       --visibility <visibility>  Set the visibility of uploaded assets (choices: "archive", "timeline", "hidden", "locked", env: IMMICH_VISIBILITY)
   -n, --dry-run               Don't perform any actions, just show what will be done (default: false, env: IMMICH_DRY_RUN)
   -c, --concurrency <number>  Number of assets to upload at the same time (default: CPU count - 1, env: IMMICH_UPLOAD_CONCURRENCY)
@@ -156,6 +161,42 @@ How upload works, as in the original:
   change the exit code. Setup errors (no auth file, connection failure, missing API key
   permissions, invalid options) exit with 1.
 
+### Remembering hashes
+
+Finding out what is new means reading every file, every time. With `--hash-cache`, a file that has
+not changed since an earlier run is not read again, which makes a regular upload of a large folder
+much quicker:
+
+```bash
+immich-rs upload --recursive --hash-cache ~/Pictures
+```
+
+A hash counts only while the file's size, modification time and change time are all the same. With
+`--delete-duplicates` every file is read anyway, so nothing is deleted on the word of the cache.
+The hashes are in `~/.cache/immich-rs/hashes` (or below `$XDG_CACHE_HOME`), a file that is safe to
+delete. Only immich-rs has this option.
+
+### Albums from folders
+
+`--album` names an album after the folder a file is in, so `2023/Holiday` and `2024/Holiday` share
+one. `--album-by` chooses differently. For `~/Pictures/2024/Holiday/Beach/1.jpg`, uploaded with
+`--recursive ~/Pictures`:
+
+| Option | Album |
+|---|---|
+| `--album-by folder` (as `--album`) | `Beach` |
+| `--album-by path` | `2024/Holiday/Beach` |
+| `--album-by top` | `2024` |
+
+A file right in the given folder goes into an album with that folder's name. `--album-by` turns
+albums on by itself, and cannot be combined with `--album-name`. Only immich-rs has this option.
+
+### Deleting local files
+
+- `--delete` deletes what this run sent, once the server has it.
+- `--delete-duplicates` deletes the files the server says it already has. Files it turns down for
+  another reason stay and are listed, and so do files whose copy on the server is in the trash.
+
 Boolean environment variables follow commander.js rules: the option is enabled whenever the
 variable is set, whatever its value (`IMMICH_RECURSIVE=false` still enables `--recursive`), and
 `IMMICH_PROGRESS_BAR` set to anything hides the progress bars.
@@ -163,8 +204,17 @@ variable is set, whatever its value (`IMMICH_RECURSIVE=false` still enables `--r
 ## Differences from the original
 
 Console messages, exit codes, requests sent to the server and the `auth.yml` format were compared
-against `immich` 3.4.2 and match. The known differences:
+against `immich` 4.0.1 and match. The known differences:
 
+- **Deleting duplicates.** The original's `--delete-duplicates` deletes every file the server turns
+  down, whatever the reason, and also when the server's copy is in the trash. immich-rs keeps
+  those. With `--json-output`, files turned down are listed under `rejects`, when there are any.
+- **Identical files in one upload.** With `--json-output`, the second of two identical files is
+  listed under `duplicates`. The original lists both under `newAssets`.
+- **Failed checks are told.** When the server cannot be asked which files it has, the original
+  leaves those files out without a word. immich-rs says so.
+- **Another major version.** When something fails and the server is of another major version than
+  immich-rs was made for, a note says so.
 - **Ordering.** The original lists files in JSON output, and adds them to albums, in the order
   hashing and uploads happened to finish. immich-rs uses sorted path order, so output is
   deterministic.
@@ -201,8 +251,8 @@ against `immich` 3.4.2 and match. The known differences:
 
 ## Keeping up with upstream
 
-The version number is the `@immich/cli` version whose behaviour immich-rs matches: 3.4.2 means
-the same commands and output as `@immich/cli` 3.4.2.
+The version number is the `@immich/cli` version whose behaviour immich-rs matches: 4.0.1 means
+the same commands and output as `@immich/cli` 4.0.1.
 
 On the 1st of every month, the [checkup workflow](.github/workflows/checkup.yml) runs:
 
@@ -229,8 +279,8 @@ cargo build --release
 To release, push a tag that matches the version in Cargo.toml:
 
 ```bash
-git tag v3.4.2
-git push origin v3.4.2
+git tag v4.0.1
+git push origin v4.0.1
 ```
 
 The [release workflow](.github/workflows/release.yml) builds the static binaries, checks them

@@ -3,9 +3,10 @@
 //! files is sent as soon as all of its files are hashed.
 
 use std::collections::HashSet;
+use std::io;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
@@ -16,7 +17,9 @@ use crate::api::{BulkCheckItem, BulkCheckResult, Client};
 use crate::cli::UploadOptions;
 use crate::error::{Error, Result, node_io_error};
 use crate::hash::sha1_file;
-use crate::output::{self, Asset, byte_size, s};
+use crate::hash_cache::{HashCache, Stamp};
+use crate::output::{self, Asset, Reject, byte_size, s};
+use crate::pathutil;
 use crate::queue::{self, ATTEMPTS};
 use crate::signal;
 
@@ -25,16 +28,21 @@ const BATCH_SIZE: usize = 5000;
 
 type Checksum = std::result::Result<String, String>;
 
-/// The server's verdict for one checked batch, in response order.
+/// The server's verdict on the checked files, in response order.
 #[derive(Debug, Default)]
-struct BatchOutcome {
-    new_files: Vec<String>,
-    duplicates: Vec<Asset>,
+pub struct Verdict {
+    pub new_files: Vec<String>,
+    /// Files the server already has.
+    pub duplicates: Vec<Asset>,
+    /// Those of `duplicates` whose copy on the server is in the trash, soon to be gone.
+    pub trashed: HashSet<String>,
+    /// Files turned down for another reason, so the server does not have them.
+    pub rejects: Vec<Reject>,
 }
 
-fn classify(requested: &[BulkCheckItem], results: Vec<BulkCheckResult>) -> BatchOutcome {
+fn classify(requested: &[BulkCheckItem], results: Vec<BulkCheckResult>) -> Verdict {
     let requested: HashSet<&str> = requested.iter().map(|item| item.id.as_str()).collect();
-    let mut outcome = BatchOutcome::default();
+    let mut outcome = Verdict::default();
     for result in results {
         if !requested.contains(result.id.as_str()) {
             eprintln!("Ignoring unexpected file in bulk upload check response: {}", result.id);
@@ -42,7 +50,16 @@ fn classify(requested: &[BulkCheckItem], results: Vec<BulkCheckResult>) -> Batch
         }
         if result.action == "accept" {
             outcome.new_files.push(result.id);
+        } else if result.reason.as_deref() != Some("duplicate") || result.asset_id.is_none() {
+            // Only what the server says it has, and names, may count as a duplicate: those can be deleted here.
+            outcome.rejects.push(Reject {
+                filepath: result.id,
+                reason: result.reason.unwrap_or_else(|| "no reason given".to_string()),
+            });
         } else {
+            if result.is_trashed == Some(true) {
+                outcome.trashed.insert(result.id.clone());
+            }
             outcome.duplicates.push(Asset {
                 id: result.asset_id,
                 filepath: result.id,
@@ -66,7 +83,12 @@ struct Pipeline<'a> {
     next_file: AtomicUsize,
     checksums: Vec<Mutex<Option<Checksum>>>,
     unhashed_per_batch: Vec<Mutex<usize>>,
-    outcomes: Vec<Mutex<Option<BatchOutcome>>>,
+    outcomes: Vec<Mutex<Option<Verdict>>>,
+    /// Checksums of earlier runs, with `--hash-cache`.
+    cache: Option<Mutex<HashCache>>,
+    /// Whether those may stand in for reading a file.
+    trusts_cache: bool,
+    has_failed_batch: AtomicBool,
 }
 
 impl<'a> Pipeline<'a> {
@@ -86,6 +108,9 @@ impl<'a> Pipeline<'a> {
             checksums: files.iter().map(|_| Mutex::new(None)).collect(),
             unhashed_per_batch: Vec::new(),
             outcomes: (0..batch_count).map(|_| Mutex::new(None)).collect(),
+            cache: None,
+            trusts_cache: false,
+            has_failed_batch: AtomicBool::new(false),
         };
         let unhashed_per_batch = (0..batch_count)
             .map(|batch| Mutex::new(pipeline.batch_range(batch).len()))
@@ -100,13 +125,31 @@ impl<'a> Pipeline<'a> {
         batch * BATCH_SIZE..self.files.len().min((batch + 1) * BATCH_SIZE)
     }
 
+    /// The checksum of a file: the one kept from an earlier run while the file is unchanged.
+    fn checksum(&self, path: &str) -> io::Result<String> {
+        let Some(cache) = &self.cache else {
+            return sha1_file(Path::new(path));
+        };
+        let absolute = pathutil::resolve(&pathutil::current_dir(), path);
+        let before = Stamp::of(&std::fs::metadata(path)?);
+        if self.trusts_cache
+            && let Some(checksum) = lock(cache).get(&absolute, before)
+        {
+            return Ok(checksum);
+        }
+        let checksum = sha1_file(Path::new(path))?;
+        let after = Stamp::of(&std::fs::metadata(path)?);
+        lock(cache).put(&absolute, before, after, &checksum);
+        Ok(checksum)
+    }
+
     /// Hashes files until none are left, announcing each batch whose files are all hashed.
     fn hash_files(&self, completed_batches: Sender<usize>) {
         loop {
             let index = self.next_file.fetch_add(1, Ordering::SeqCst);
             let Some(path) = self.files.get(index) else { break };
             let checksum = queue::run_with_retries(path, ATTEMPTS, &|path: &String| {
-                sha1_file(Path::new(path)).map_err(|error| node_io_error(&error, "open", path))
+                self.checksum(path).map_err(|error| node_io_error(&error, "open", path))
             });
             if checksum.is_ok()
                 && let Some((hash_bar, _)) = &self.bars
@@ -156,12 +199,32 @@ impl<'a> Pipeline<'a> {
         let response = queue::run_with_retries(&items, ATTEMPTS, &|items: &Vec<BulkCheckItem>| {
             self.client.check_bulk_upload(items).map_err(|error| error.to_string())
         });
-        // Like the original, a batch that fails every attempt is silently left out.
-        let Ok(results) = response else { return };
+        // Like the original, a batch that fails every attempt is left out; unlike it, not silently.
+        let results = match response {
+            Ok(results) => results,
+            Err(error) => {
+                let message = format!(
+                    "Failed to check {} file{}, not uploading them",
+                    items.len(),
+                    s(items.len())
+                );
+                self.print_error(&format!("{message} - {error}"));
+                return;
+            }
+        };
         *lock(&self.outcomes[batch]) = Some(classify(&items, results));
         if let Some((_, check_bar)) = &self.bars {
             check_bar.inc(hashed.iter().map(|(index, _)| self.sizes[*index]).sum());
         }
+    }
+
+    /// Prints a line without breaking the progress bars.
+    fn print_error(&self, text: &str) {
+        match &self.bars {
+            Some((hash_bar, _)) => hash_bar.suspend(|| eprintln!("{text}")),
+            None => eprintln!("{text}"),
+        }
+        self.has_failed_batch.store(true, Ordering::SeqCst);
     }
 
     /// Runs the hashing and checking threads to completion.
@@ -180,17 +243,18 @@ impl<'a> Pipeline<'a> {
         });
     }
 
-    /// New files and duplicates in batch order, plus the files that could not be hashed.
-    fn into_results(self) -> (Vec<String>, Vec<Asset>, Vec<(String, String)>) {
-        let mut new_files = Vec::new();
-        let mut duplicates = Vec::new();
+    /// The verdict in batch order, plus the files that could not be hashed.
+    fn into_results(self) -> (Verdict, Vec<(String, String)>) {
+        let mut verdict = Verdict::default();
         for outcome in self
             .outcomes
             .into_iter()
             .filter_map(|slot| slot.into_inner().ok().flatten())
         {
-            new_files.extend(outcome.new_files);
-            duplicates.extend(outcome.duplicates);
+            verdict.new_files.extend(outcome.new_files);
+            verdict.duplicates.extend(outcome.duplicates);
+            verdict.trashed.extend(outcome.trashed);
+            verdict.rejects.extend(outcome.rejects);
         }
         let failures = self
             .files
@@ -201,19 +265,18 @@ impl<'a> Pipeline<'a> {
                 _ => None,
             })
             .collect();
-        (new_files, duplicates, failures)
+        (verdict, failures)
     }
 }
 
 /// Splits `files` into new files and duplicates, printing the original's summary lines.
-pub fn check_for_duplicates(
-    client: &Client,
-    files: Vec<String>,
-    options: &UploadOptions,
-) -> Result<(Vec<String>, Vec<Asset>)> {
+pub fn check_for_duplicates(client: &Client, files: Vec<String>, options: &UploadOptions) -> Result<Verdict> {
     if options.skip_hash {
         println!("Skipping hash check, assuming all files are new");
-        return Ok((files, Vec::new()));
+        return Ok(Verdict {
+            new_files: files,
+            ..Verdict::default()
+        });
     }
 
     let sizes: Vec<u64> = files.iter().map(|path| fs_size(path)).collect::<Result<_>>()?;
@@ -229,22 +292,40 @@ pub fn check_for_duplicates(
         None
     };
 
-    let pipeline = Pipeline::new(client, &files, &sizes, bars);
+    let mut pipeline = Pipeline::new(client, &files, &sizes, bars);
+    if options.hash_cache {
+        pipeline.cache = HashCache::open().map(Mutex::new);
+        // Files about to be deleted here are always read: only what they hold now counts.
+        pipeline.trusts_cache = !options.delete_duplicates;
+    }
     pipeline.run(options.concurrency.max(1));
     if let Some((hash_bar, check_bar)) = &pipeline.bars {
         hash_bar.abandon();
         check_bar.abandon();
     }
-    let (new_files, duplicates, failures) = pipeline.into_results();
+    if let Some(cache) = &pipeline.cache {
+        lock(cache).save();
+    }
+    let has_failed_batch = pipeline.has_failed_batch.load(Ordering::SeqCst);
+    let (verdict, failures) = pipeline.into_results();
 
     println!(
         "Found {} new files and {} duplicate{}",
-        new_files.len(),
-        duplicates.len(),
-        s(duplicates.len())
+        verdict.new_files.len(),
+        verdict.duplicates.len(),
+        s(verdict.duplicates.len())
     );
     output::print_failures("Failed to verify", "file", &failures);
-    Ok((new_files, duplicates))
+    let rejected: Vec<(String, String)> = verdict
+        .rejects
+        .iter()
+        .map(|reject| (reject.filepath.clone(), reject.reason.clone()))
+        .collect();
+    output::print_failures("The server does not take", "file", &rejected);
+    if has_failed_batch {
+        client.print_version_hint();
+    }
+    Ok(verdict)
 }
 
 fn fs_size(path: &str) -> Result<u64> {
@@ -259,42 +340,40 @@ mod tests {
 
     #[test]
     fn classifies_bulk_check_results() {
-        let requested = vec![
-            BulkCheckItem {
-                id: "/a.jpg".to_string(),
+        let ids = [
+            "/new.jpg",
+            "/have.jpg",
+            "/trash.jpg",
+            "/odd.xyz",
+            "/unnamed.jpg",
+            "/why.jpg",
+        ];
+        let requested: Vec<BulkCheckItem> = ids
+            .iter()
+            .map(|id| BulkCheckItem {
+                id: id.to_string(),
                 checksum: "1".to_string(),
-            },
-            BulkCheckItem {
-                id: "/b.jpg".to_string(),
-                checksum: "2".to_string(),
-            },
-        ];
-        let results = vec![
-            BulkCheckResult {
-                id: "/a.jpg".to_string(),
-                action: "accept".to_string(),
-                asset_id: None,
-            },
-            BulkCheckResult {
-                id: "/b.jpg".to_string(),
-                action: "reject".to_string(),
-                asset_id: Some("x".to_string()),
-            },
-            BulkCheckResult {
-                id: "/other.jpg".to_string(),
-                action: "accept".to_string(),
-                asset_id: None,
-            },
-        ];
-        let outcome = classify(&requested, results);
-        assert_eq!(outcome.new_files, vec!["/a.jpg"]);
-        assert_eq!(
-            outcome.duplicates,
-            vec![Asset {
-                id: Some("x".to_string()),
-                filepath: "/b.jpg".to_string()
-            }]
-        );
+            })
+            .collect();
+        let results: Vec<BulkCheckResult> = serde_json::from_str(
+            r#"[
+                {"id": "/new.jpg", "action": "accept"},
+                {"id": "/have.jpg", "action": "reject", "reason": "duplicate", "assetId": "x", "isTrashed": false},
+                {"id": "/trash.jpg", "action": "reject", "reason": "duplicate", "assetId": "y", "isTrashed": true},
+                {"id": "/odd.xyz", "action": "reject", "reason": "unsupported-format"},
+                {"id": "/unnamed.jpg", "action": "reject", "reason": "duplicate"},
+                {"id": "/why.jpg", "action": "reject", "assetId": "z"},
+                {"id": "/other.jpg", "action": "accept"}
+            ]"#,
+        )
+        .expect("results");
+        let verdict = classify(&requested, results);
+        assert_eq!(verdict.new_files, vec!["/new.jpg"]);
+        let duplicates: Vec<&str> = verdict.duplicates.iter().map(|asset| asset.filepath.as_str()).collect();
+        assert_eq!(duplicates, vec!["/have.jpg", "/trash.jpg"]);
+        assert_eq!(verdict.trashed, HashSet::from(["/trash.jpg".to_string()]));
+        let rejects: Vec<&str> = verdict.rejects.iter().map(|reject| reject.filepath.as_str()).collect();
+        assert_eq!(rejects, vec!["/odd.xyz", "/unnamed.jpg", "/why.jpg"]);
     }
 
     #[test]

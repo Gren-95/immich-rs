@@ -10,6 +10,7 @@ mod date;
 mod duplicates;
 mod error;
 mod hash;
+mod hash_cache;
 mod ignore;
 mod multipart;
 mod output;

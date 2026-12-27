@@ -20,8 +20,11 @@ pub fn upload(global: &GlobalOptions, options: UploadOptions) -> Result<()> {
     let connection = authenticate(global)?;
     let client = Arc::new(connection.client);
     require_permissions(&client, &["asset.upload"])?;
+    run(&client, options).inspect_err(|_| client.print_version_hint())
+}
 
-    let files = scan(&client, &options)?;
+fn run(client: &Arc<Client>, options: UploadOptions) -> Result<()> {
+    let files = scan(client, &options)?;
     if files.is_empty() {
         if options.watch {
             println!("No files found initially.");
@@ -34,11 +37,11 @@ pub fn upload(global: &GlobalOptions, options: UploadOptions) -> Result<()> {
     let options = Arc::new(options);
     let watcher = if options.watch {
         println!("Watching for changes...");
-        Some(watch::start(Arc::clone(&client), Arc::clone(&options))?)
+        Some(watch::start(Arc::clone(client), Arc::clone(&options))?)
     } else {
         None
     };
-    upload_batch(&client, files, &options)?;
+    upload_batch(client, files, &options)?;
     if let Some(watcher) = watcher {
         watcher.wait();
     }
@@ -62,15 +65,39 @@ fn scan(client: &Client, options: &UploadOptions) -> Result<Vec<String>> {
 
 /// Hash, check, upload, report, then update albums and delete local files for one set of files.
 pub fn upload_batch(client: &Client, files: Vec<String>, options: &UploadOptions) -> Result<()> {
-    let (new_files, duplicates) = check_for_duplicates(client, files, options)?;
-    let new_assets = upload_files(client, &new_files, options)?;
+    let checked = check_for_duplicates(client, files, options)?;
+    let uploaded = upload_files(client, &checked.new_files, options)?;
     if options.json_output {
-        println!("{}", output::json_output(&new_files, &duplicates, &new_assets));
+        let duplicates = [checked.duplicates.as_slice(), &uploaded.duplicates].concat();
+        println!(
+            "{}",
+            output::json_output(&checked.new_files, &duplicates, &uploaded.new_assets, &checked.rejects)
+        );
     }
-    let mut album_assets = new_assets.clone();
-    album_assets.extend(duplicates.iter().cloned());
+    // With `--delete`, a file the server turned out to have goes too: it was sent, and is there.
+    let sent = [uploaded.new_assets, uploaded.duplicates].concat();
+    let album_assets = [sent.as_slice(), &checked.duplicates].concat();
     update_albums(client, &album_assets, options)?;
-    delete_files(&new_assets, &duplicates, options)
+    let (trashed, kept_by_server): (Vec<Asset>, Vec<Asset>) = checked
+        .duplicates
+        .into_iter()
+        .partition(|asset| checked.trashed.contains(&asset.filepath));
+    if options.delete_duplicates && !trashed.is_empty() {
+        println!(
+            "Not deleting {} local duplicate{} whose copy on the server is in the trash",
+            trashed.len(),
+            s(trashed.len())
+        );
+    }
+    delete_files(&sent, &kept_by_server, options)
+}
+
+/// What became of the files that were sent.
+#[derive(Default)]
+struct Uploaded {
+    new_assets: Vec<Asset>,
+    /// Files the server had by then, such as the second of two identical files.
+    duplicates: Vec<Asset>,
 }
 
 /// Running totals of an upload. Like the original, the progress bar fills with newly created
@@ -114,10 +141,10 @@ impl UploadTally {
     }
 }
 
-fn upload_files(client: &Client, files: &[String], options: &UploadOptions) -> Result<Vec<Asset>> {
+fn upload_files(client: &Client, files: &[String], options: &UploadOptions) -> Result<Uploaded> {
     if files.is_empty() {
         println!("All assets were already uploaded, nothing to do.");
-        return Ok(Vec::new());
+        return Ok(Uploaded::default());
     }
     let metadata: Vec<fs::Metadata> = files
         .iter()
@@ -128,13 +155,17 @@ fn upload_files(client: &Client, files: &[String], options: &UploadOptions) -> R
 
     if options.dry_run {
         println!("Would have uploaded {summary}");
-        return Ok(files
+        let new_assets = files
             .iter()
             .map(|path| Asset {
                 id: Some(String::new()),
                 filepath: path.clone(),
             })
-            .collect());
+            .collect();
+        return Ok(Uploaded {
+            new_assets,
+            ..Uploaded::default()
+        });
     }
 
     let tally = UploadTally::default();
@@ -147,30 +178,41 @@ fn upload_files(client: &Client, files: &[String], options: &UploadOptions) -> R
     let indices: Vec<usize> = (0..files.len()).collect();
     let results = queue::run(&indices, options.concurrency, ATTEMPTS, |&index| {
         let response = client.upload_asset(&files[index], &metadata[index], options.visibility.as_deref())?;
-        tally.record(response.status == "duplicate", metadata[index].len());
+        let is_duplicate = response.status == "duplicate";
+        tally.record(is_duplicate, metadata[index].len());
         if let Some(bar) = &bar {
             bar.set_position(tally.created_bytes.load(Ordering::SeqCst));
         }
-        Ok(response.id)
+        Ok((response.id, is_duplicate))
     });
     if let Some(bar) = &bar {
         bar.abandon();
     }
     tally.print_summary();
 
-    let mut new_assets = Vec::new();
+    let mut uploaded = Uploaded::default();
     let mut failures = Vec::new();
     for (path, result) in files.iter().zip(results) {
         match result {
-            Ok(id) => new_assets.push(Asset {
-                id: Some(id),
-                filepath: path.clone(),
-            }),
+            Ok((id, is_duplicate)) => {
+                let list = if is_duplicate {
+                    &mut uploaded.duplicates
+                } else {
+                    &mut uploaded.new_assets
+                };
+                list.push(Asset {
+                    id: Some(id),
+                    filepath: path.clone(),
+                });
+            }
             Err(error) => failures.push((path.clone(), error)),
         }
     }
     output::print_failures("Failed to upload", "asset", &failures);
-    Ok(new_assets)
+    if !failures.is_empty() {
+        client.print_version_hint();
+    }
+    Ok(uploaded)
 }
 
 fn delete_files(uploaded: &[Asset], duplicates: &[Asset], options: &UploadOptions) -> Result<()> {

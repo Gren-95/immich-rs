@@ -280,20 +280,31 @@ pub struct Asset {
     pub filepath: String,
 }
 
+/// A file the server does not take, for another reason than already having it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Reject {
+    pub filepath: String,
+    pub reason: String,
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct JsonOutput<'a> {
     new_files: &'a [String],
     duplicates: &'a [Asset],
     new_assets: &'a [Asset],
+    #[serde(skip_serializing_if = "<[Reject]>::is_empty")]
+    rejects: &'a [Reject],
 }
 
-/// `JSON.stringify({ newFiles, duplicates, newAssets }, undefined, 4)`.
-pub fn json_output(new_files: &[String], duplicates: &[Asset], new_assets: &[Asset]) -> String {
+/// `JSON.stringify({ newFiles, duplicates, newAssets }, undefined, 4)`, plus `rejects` when the
+/// server turned files down.
+pub fn json_output(new_files: &[String], duplicates: &[Asset], new_assets: &[Asset], rejects: &[Reject]) -> String {
     let output = JsonOutput {
         new_files,
         duplicates,
         new_assets,
+        rejects,
     };
     let mut buffer = Vec::new();
     let formatter = serde_json::ser::PrettyFormatter::with_indent(b"    ");
@@ -374,6 +385,11 @@ mod tests {
     ],
     "newAssets": []
 }"#;
-        assert_eq!(json_output(&new_files, &duplicates, &[]), expected);
+        assert_eq!(json_output(&new_files, &duplicates, &[], &[]), expected);
+        let rejects = vec![Reject {
+            filepath: "/p/d.xyz".to_string(),
+            reason: "unsupported-format".to_string(),
+        }];
+        assert!(json_output(&[], &[], &[], &rejects).contains("\"reason\": \"unsupported-format\""));
     }
 }

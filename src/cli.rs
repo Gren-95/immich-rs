@@ -13,6 +13,8 @@ const HELP_TEMPLATE: &str = "{usage-heading} {usage}\n\n{about-with-newline}\n{a
 /// commander lists the options before the commands.
 const ROOT_HELP_TEMPLATE: &str =
     "{usage-heading} {usage}\n\n{about-with-newline}\nOptions:\n{options}\n\nCommands:\n{subcommands}\n";
+/// Which folders `--album-by` names an album after.
+pub const ALBUM_BY_CHOICES: [&str; 3] = ["folder", "path", "top"];
 pub const VISIBILITY_CHOICES: [&str; 4] = ["archive", "timeline", "hidden", "locked"];
 
 fn config_directory_help() -> String {
@@ -185,6 +187,11 @@ pub struct UploadArgs {
         help = "Don't hash files before upload (default: false, env: IMMICH_SKIP_HASH)")]
     pub skip_hash: bool,
 
+    #[arg(long = "hash-cache", action = ArgAction::SetTrue, value_parser = FalseyValueParser::new(),
+        env = "IMMICH_RS_HASH_CACHE", hide_env = true,
+        help = "Remember hashes, so unchanged files are not read again next time (default: false, env: IMMICH_RS_HASH_CACHE)")]
+    pub hash_cache: bool,
+
     #[arg(short = 'H', long = "include-hidden", action = ArgAction::SetTrue, value_parser = FalseyValueParser::new(),
         env = "IMMICH_INCLUDE_HIDDEN", hide_env = true,
         help = "Include hidden folders (default: false, env: IMMICH_INCLUDE_HIDDEN)")]
@@ -204,6 +211,15 @@ pub struct UploadArgs {
         help = "Add all assets to specified album (env: IMMICH_ALBUM_NAME)"
     )]
     pub album_name: Option<String>,
+
+    #[arg(
+        long = "album-by",
+        value_name = "folders",
+        env = "IMMICH_RS_ALBUM_BY",
+        hide_env = true,
+        help = "Create albums named after the folder, its path below the given folder, or the topmost folder (choices: \"folder\", \"path\", \"top\", env: IMMICH_RS_ALBUM_BY)"
+    )]
+    pub album_by: Option<String>,
 
     #[arg(
         long = "visibility",
@@ -251,6 +267,18 @@ pub struct UploadArgs {
     pub paths: Vec<String>,
 }
 
+/// Which folders name the album of a file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum AlbumBy {
+    /// The folder the file is in, as `--album` does.
+    #[default]
+    Folder,
+    /// Every folder from the given one down to the file: `2024/Holiday`.
+    Path,
+    /// The first folder below the given one, so its subfolders share an album.
+    Top,
+}
+
 /// Options shared by every command.
 #[derive(Debug, Clone)]
 pub struct GlobalOptions {
@@ -267,9 +295,11 @@ pub struct UploadOptions {
     pub recursive: bool,
     pub ignore: Option<String>,
     pub skip_hash: bool,
+    pub hash_cache: bool,
     pub include_hidden: bool,
     pub album: bool,
     pub album_name: Option<String>,
+    pub album_by: AlbumBy,
     pub visibility: Option<String>,
     pub dry_run: bool,
     pub concurrency: usize,
@@ -345,6 +375,22 @@ fn check_visibility(matches: &ArgMatches, visibility: Option<&str>) -> Result<()
     }
 }
 
+fn parse_album_by(matches: &ArgMatches, value: Option<&str>) -> Result<AlbumBy, String> {
+    match value {
+        None | Some("folder") => Ok(AlbumBy::Folder),
+        Some("path") => Ok(AlbumBy::Path),
+        Some("top") => Ok(AlbumBy::Top),
+        Some(other) => Err(invalid_value(
+            matches,
+            "album_by",
+            "--album-by <folders>",
+            "IMMICH_RS_ALBUM_BY",
+            other,
+            &format!("Allowed choices are {}.", ALBUM_BY_CHOICES.join(", ")),
+        )),
+    }
+}
+
 /// `--concurrency`, which must be a whole number of at least 1.
 fn parse_concurrency(matches: &ArgMatches, value: Option<&str>) -> Result<usize, String> {
     let Some(text) = value else {
@@ -389,6 +435,12 @@ fn resolve_upload(matches: &ArgMatches, args: UploadArgs) -> Result<UploadOption
     )?;
     check_conflict(
         matches,
+        ("album_name", "-A, --album-name <name>", "IMMICH_ALBUM_NAME"),
+        ("album_by", "--album-by <folders>", "IMMICH_RS_ALBUM_BY"),
+    )?;
+    let album_by = parse_album_by(matches, args.album_by.as_deref())?;
+    check_conflict(
+        matches,
         ("dry_run", "-n, --dry-run", "IMMICH_DRY_RUN"),
         ("skip_hash", "--skip-hash", "IMMICH_SKIP_HASH"),
     )?;
@@ -400,9 +452,12 @@ fn resolve_upload(matches: &ArgMatches, args: UploadArgs) -> Result<UploadOption
         recursive: flag("recursive", args.recursive),
         ignore: args.ignore,
         skip_hash: flag("skip_hash", args.skip_hash),
+        hash_cache: flag("hash_cache", args.hash_cache),
         include_hidden: flag("include_hidden", args.include_hidden),
-        album: flag("album", args.album),
+        // `--album-by` asks for albums by itself.
+        album: flag("album", args.album) || args.album_by.is_some(),
         album_name: args.album_name,
+        album_by,
         visibility: args.visibility,
         dry_run: flag("dry_run", args.dry_run),
         concurrency,
@@ -510,6 +565,22 @@ mod tests {
         let options = upload(&["--watch", "-c", "4", "dir"]).expect("parse");
         assert!(options.watch && !options.progress);
         assert_eq!(options.concurrency, 4);
+    }
+
+    #[test]
+    fn album_by_turns_albums_on() {
+        let options = upload(&["--album-by", "path", "dir"]).expect("parse");
+        assert!(options.album && options.album_by == AlbumBy::Path);
+        let options = upload(&["-a", "dir"]).expect("parse");
+        assert!(options.album && options.album_by == AlbumBy::Folder);
+        assert!(!upload(&["dir"]).expect("parse").album);
+        assert_eq!(
+            upload(&["--album-by", "year", "dir"]).err().as_deref(),
+            Some(
+                "error: option '--album-by <folders>' argument 'year' is invalid. Allowed choices are folder, path, top."
+            )
+        );
+        assert!(upload(&["--album-by", "top", "-A", "x", "dir"]).is_err());
     }
 
     #[test]

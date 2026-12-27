@@ -1,7 +1,7 @@
 [package]
 name = "immich-rs"
 # Tracks the version of @immich/cli whose behaviour this rewrite mirrors.
-version = "3.4.2"
+version = "4.0.1"
 edition = "2024"
 description = "A Rust rewrite of the Immich command line interface"
 license = "AGPL-3.0-only"
